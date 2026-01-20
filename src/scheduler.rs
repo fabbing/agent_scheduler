@@ -1,0 +1,138 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+};
+use tracing::{debug, error, info};
+
+use super::*;
+use check::{Check, CheckID, CheckReceiver, CheckSender};
+use job::JobQueue;
+
+#[derive(Debug)]
+struct JobQueueWrapper {
+    job_queue: Arc<JobQueue>,
+    join_handle: JoinHandle<()>,
+}
+
+#[derive(Debug)]
+pub struct Scheduler {
+    checks_tx: CheckSender,
+    checks_rx: Option<CheckReceiver>,
+    job_queues: Mutex<HashMap<Duration, JobQueueWrapper>>, // FIXME can we avoid the Arc, despite the ref in checks_queue?
+    checks_queue: RwLock<HashMap<CheckID, Arc<JobQueue>>>,
+}
+
+impl Scheduler {
+    pub fn new() -> Self {
+        let (checks_tx, checks_rx) = mpsc::channel(1); // FIXME
+        Self {
+            checks_tx,
+            checks_rx: Some(checks_rx),
+            job_queues: Mutex::new(HashMap::new()),
+            checks_queue: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn get_checks_rx(&mut self) -> CheckReceiver {
+        self.checks_rx
+            .take()
+            .expect("check_rx not already consunmed")
+    }
+
+    pub async fn run(&self) {
+        let mut job_queues = self.job_queues.lock().await;
+
+        for (_, jqw) in job_queues.drain() {
+            if let Err(err) = jqw.join_handle.await {
+                error!("Job task failed: {err}");
+            }
+        }
+    }
+
+    pub async fn enter(self: Arc<Self>, check: ArcMutex<Check>) {
+        let (id, interval) = {
+            let check = check.lock().await;
+            (check.id, check.interval)
+        };
+
+        debug!(
+            "Check #{id} of interval {} sec to schedule",
+            interval.as_secs()
+        );
+
+        if interval.is_zero() {
+            self.enqueue_once(check).await;
+            return;
+        }
+
+        let job_queue = self.clone().get_job_queue(interval).await;
+        job_queue.add_job(check).await;
+
+        if let Some(_) = self
+            .checks_queue
+            .write()
+            .unwrap()
+            .insert(id, job_queue.clone())
+        {
+            error!("Check #{id} was already scheduled!")
+        }
+    }
+
+    pub async fn cancel(self: Arc<Self>, id: CheckID) {
+        debug!("Unscheduling check #{id}");
+
+        let maybe_queue = self.checks_queue.write().unwrap().remove(&id);
+        if maybe_queue.is_none() {
+            info!("Check #{id} not scheduled");
+            return;
+        }
+        let job_queue = maybe_queue.unwrap();
+
+        if job_queue.remove_job(id).await == false {
+            error!("check #{id} not found in JobQueue");
+        }
+    }
+
+    pub async fn enqueue(&self, check: ArcMutex<Check>) {
+        if let Err(err) = self.checks_tx.send(check).await {
+            error!("enqueue check: {err}")
+        }
+    }
+
+    // TODO cancellable
+    pub async fn enqueue_once(&self, check: ArcMutex<Check>) {
+        if let Err(err) = self.checks_tx.send(check).await {
+            error!("enqueue_once check: {err}")
+        }
+    }
+
+    // FIXME can we avoid going through an Arc?
+    async fn get_job_queue(self: Arc<Self>, interval: Duration) -> Arc<JobQueue> {
+        debug!("Getting a JobQueue for {} sec interval", interval.as_secs());
+
+        let mut job_queues = self.job_queues.lock().await;
+
+        if let Some(wrapper) = job_queues.get(&interval) {
+            return wrapper.job_queue.clone();
+        }
+
+        let queue = Arc::new(JobQueue::new(interval));
+        let handle = queue.clone().run(self.clone());
+        let wrapper = JobQueueWrapper {
+            job_queue: queue.clone(),
+            join_handle: handle,
+        };
+        let maybe = job_queues.insert(interval, wrapper);
+        assert!(maybe.is_none());
+
+        queue
+    }
+
+    pub fn is_check_scheduled(&self, id: CheckID) -> bool {
+        self.checks_queue.read().unwrap().contains_key(&id)
+    }
+}
