@@ -1,7 +1,6 @@
-use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use tracing::info;
+use tracing::{error, info};
 
 use super::*;
 
@@ -17,15 +16,16 @@ impl RunningCheckTracker {
         }
     }
 
-    pub async fn add_check(&self, check: ArcMutex<Check>) -> Result<()> {
+    pub async fn add_check(&self, check: ArcMutex<Check>) -> bool {
         let id = check.lock().await.id;
 
         let mut running = self.running.lock().unwrap();
         if running.contains_key(&id) {
-            bail!("check #{} already present", id)
+            info!("check #{} already present", id);
+            return false;
         }
         running.insert(id, check.clone());
-        Ok(())
+        true
     }
 
     pub async fn remove_check(&self, check: ArcMutex<Check>) {
@@ -34,7 +34,7 @@ impl RunningCheckTracker {
         let mut running = self.running.lock().unwrap();
         let maybe_check = running.remove(&id);
         if maybe_check.is_none() {
-            info!("check #{id} is not tracked")
+            error!("check #{id} is not tracked")
         }
     }
 

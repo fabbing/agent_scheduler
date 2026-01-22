@@ -1,24 +1,33 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use tokio::{sync::Mutex, task::JoinHandle};
 use tracing::{debug, error, trace};
 
-use super::check::CheckReceiver;
+use super::check::{CheckReceiver, CheckSender};
 use super::*;
+
+pub type RunnerID = usize;
 
 #[derive(Debug)]
 struct WorkerState {
-    workers: HashMap<WorkerID, (Arc<Worker>, JoinHandle<()>)>,
+    workers: HashMap<WorkerID, (Arc<Worker>, CheckSender, JoinHandle<()>)>,
     next: WorkerID,
 }
 
 #[derive(Debug)]
 pub struct Runner {
+    pub id: RunnerID,
     workers_state: Mutex<WorkerState>,
     tracker: Arc<RunningCheckTracker>,
     pending: Mutex<CheckReceiver>,
+}
+
+fn new_unique_id() -> WorkerID {
+    static ID: AtomicUsize = AtomicUsize::new(0);
+    ID.fetch_add(1, Ordering::SeqCst)
 }
 
 impl Runner {
@@ -28,12 +37,13 @@ impl Runner {
             next: 0,
         };
         let mut runner = Self {
+            id: new_unique_id(),
             workers_state: Mutex::new(workers_state),
             tracker: Arc::new(RunningCheckTracker::new()),
             pending: Mutex::new(pending),
         };
 
-        let worker_count = workers.unwrap_or(1); // FIXME default from Go
+        let worker_count = workers.unwrap_or(4); // FIXME default from Go
         runner.ensure_min_workers(worker_count).await;
 
         runner
@@ -45,11 +55,13 @@ impl Runner {
         let mut workers_state = self.workers_state.lock().await;
 
         for i in workers_state.workers.len()..count {
-            let id = WorkerID::try_from(i).expect("WorkerID overflow");
-            let worker = Worker::new(id, self.tracker.clone());
+            let worker_id = WorkerID::try_from(i).expect("WorkerID overflow");
+            let (worker, check_tx) = Worker::new(worker_id, self.id, self.tracker.clone());
             let worker = Arc::new(worker);
             let handle = worker.clone().run().await;
-            let old = workers_state.workers.insert(id, (worker, handle));
+            let old = workers_state
+                .workers
+                .insert(worker_id, (worker, check_tx, handle));
             assert!(old.is_none());
         }
     }
@@ -68,7 +80,16 @@ impl Runner {
                         }
                     }
                     None => {
-                        error!("Unexpected close of checks channel");
+                        debug!("Shutting down...");
+                        let mut workers_state = self.workers_state.lock().await;
+                        let handles = workers_state
+                            .workers
+                            .drain()
+                            .map(|(_, (_, _, h))| h)
+                            .collect::<Vec<_>>(); // drop check_tx to signal shutdown
+                        for handle in handles {
+                            handle.await.expect("joinable worker")
+                        }
                         break;
                     }
                 }
@@ -77,7 +98,6 @@ impl Runner {
     }
 
     // FIXME should wait for the first one to be ready
-    // Will multiple send in select
     pub async fn send_to_worker(&self, check: ArcMutex<Check>) -> Result<()> {
         let check_id = check.lock().await.id;
 
@@ -88,8 +108,8 @@ impl Runner {
         for i in 0..(workers.len() as WorkerID) {
             // FIXME overflow
             let i = (index + i) % (workers.len() as WorkerID);
-            let (worker, _) = &workers[&i];
-            match worker.check_tx.try_send(check.clone()) {
+            let (worker, check_tx, _) = &workers[&i];
+            match check_tx.try_send(check.clone()) {
                 Ok(()) => {
                     debug!(
                         "Non blocking send of check #{check_id} to worker #{}",
@@ -103,12 +123,12 @@ impl Runner {
             }
         }
 
-        let (worker, _) = &workers[&index];
+        let (worker, check_tx, _) = &workers[&index];
         debug!(
             "Blocking send of check #{check_id} to worker #{}",
             worker.id
         );
-        worker.check_tx.send(check.clone()).await?;
+        check_tx.send(check.clone()).await?;
         debug!("Check #{check_id} sent to worker #{}", worker.id);
 
         workers_state.next = (index + 1) % (workers_state.workers.len() as WorkerID);

@@ -21,30 +21,32 @@ struct JobQueueWrapper {
 #[derive(Debug)]
 pub struct Scheduler {
     checks_tx: CheckSender,
-    checks_rx: Option<CheckReceiver>,
     job_queues: Mutex<HashMap<Duration, JobQueueWrapper>>, // FIXME can we avoid the Arc, despite the ref in checks_queue?
     checks_queue: RwLock<HashMap<CheckID, Arc<JobQueue>>>,
 }
 
 impl Scheduler {
-    pub fn new() -> Self {
+    pub fn new() -> (Self, CheckReceiver) {
         let (checks_tx, checks_rx) = mpsc::channel(1); // FIXME
-        Self {
+        let scheduler = Self {
             checks_tx,
-            checks_rx: Some(checks_rx),
             job_queues: Mutex::new(HashMap::new()),
             checks_queue: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub fn get_checks_rx(&mut self) -> CheckReceiver {
-        self.checks_rx
-            .take()
-            .expect("check_rx not already consunmed")
+        };
+        (scheduler, checks_rx)
     }
 
     pub async fn run(&self) {
+        // TODO prevent double run
+    }
+
+    // TODO prevent any further call to `enter`?
+    pub async fn stop(self: Arc<Self>) {
         let mut job_queues = self.job_queues.lock().await;
+
+        for (_, jqw) in job_queues.iter() {
+            jqw.job_queue.clone().stop().await
+        }
 
         for (_, jqw) in job_queues.drain() {
             if let Err(err) = jqw.join_handle.await {
@@ -103,6 +105,7 @@ impl Scheduler {
         }
     }
 
+    // FIXME usefull?
     // TODO cancellable
     pub async fn enqueue_once(&self, check: ArcMutex<Check>) {
         if let Err(err) = self.checks_tx.send(check).await {

@@ -17,8 +17,8 @@ async fn main() -> Result<()> {
 
     info!("Hello, world!");
 
-    let mut scheduler = Scheduler::new();
-    let runner = Runner::new(scheduler.get_checks_rx(), None).await;
+    let (scheduler, checks_rx) = Scheduler::new();
+    let runner = Runner::new(checks_rx, Some(2)).await;
 
     let scheduler = Arc::new(scheduler);
     let runner = Arc::new(runner);
@@ -32,23 +32,29 @@ async fn main() -> Result<()> {
     };
     let check2 = Check {
         id: 43,
-        interval: Duration::from_secs(5),
-        sleep: Duration::from_secs(6)
+        interval: Duration::from_secs(10),
+        sleep: Duration::from_secs(6),
     };
 
     scheduler.clone().enter(Arc::new(Mutex::new(check1))).await;
     scheduler.clone().enter(Arc::new(Mutex::new(check2))).await;
 
-    tokio::spawn({
-        let sched = scheduler.clone();
-        async move {
-            tokio::time::sleep(Duration::from_secs(13)).await;
-            info!("Cancelling check!");
-            sched.cancel(42).await
-        }
-    });
+    // tokio::spawn({
+    //     let sched = scheduler.clone();
+    //     async move {
+    //         tokio::time::sleep(Duration::from_secs(13)).await;
+    //         info!("Cancelling check!");
+    //         sched.cancel(43).await
 
-    scheduler.run().await;
+    //     }
+    // });
+
+    //scheduler.run().await;
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    info!("Stopping scheduler!");
+    scheduler.clone().stop().await;
+
+    assert!(Arc::strong_count(&scheduler) == 1);
 
     info!("Bye world.");
     Ok(())

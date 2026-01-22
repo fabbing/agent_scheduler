@@ -1,30 +1,36 @@
 use tokio::{sync::Mutex, sync::mpsc, task::JoinHandle};
-use tracing::{debug, error, info, trace};
+use tracing::{debug, info, trace};
 
 use super::check::{CheckReceiver, CheckSender};
 use super::*;
+use crate::runner::RunnerID;
 
-pub type WorkerID = u16;
+pub type WorkerID = usize;
 
 #[derive(Debug)]
 pub struct Worker {
     pub id: WorkerID,
+    pub runner_id: RunnerID,
     check_rx: Mutex<CheckReceiver>,
-    pub check_tx: CheckSender,
     tracker: Arc<RunningCheckTracker>,
 }
 
 impl Worker {
-    pub fn new(id: WorkerID, tracker: Arc<RunningCheckTracker>) -> Self {
-        trace!("New with id #{id}");
+    pub fn new(
+        id: WorkerID,
+        runner_id: RunnerID,
+        tracker: Arc<RunningCheckTracker>,
+    ) -> (Self, CheckSender) {
+        trace!("New worker #{id} for runnner #{runner_id}");
 
         let (check_tx, check_rx) = mpsc::channel(1);
-        Worker {
+        let worker = Worker {
             id,
+            runner_id,
             check_rx: Mutex::new(check_rx),
-            check_tx,
             tracker,
-        }
+        };
+        (worker, check_tx)
     }
 
     pub async fn run(self: Arc<Self>) -> JoinHandle<()> {
@@ -34,28 +40,36 @@ impl Worker {
     async fn run_impl(self: Arc<Self>) {
         let mut check_rx = self.check_rx.lock().await;
 
+        debug!(
+            "Woker<{}:{}>: Ready to process checks",
+            self.runner_id, self.id
+        );
+
         loop {
             match check_rx.recv().await {
                 Some(check) => {
                     let id = check.lock().await.id;
-                    debug!("Woker<{}>: Check #{id} to run", self.id);
+                    debug!("Woker<{}:{}>: Check #{id} to run", self.runner_id, self.id);
 
-                    if self.tracker.is_running(id) {
+                    if !self.tracker.add_check(check.clone()).await {
                         info!(
-                            "Woker<{}>: Check #{id} is already running, skipping",
-                            self.id
+                            "Woker<{}:{}>: Check #{id} is already running, skipping",
+                            self.runner_id, self.id
                         );
                         break;
                     }
 
-                    let _ = self.tracker.add_check(check.clone()); // FIXME err
                     {
                         let _ = check.lock().await.run().await; // FIXME err
                     }
+
                     self.tracker.remove_check(check).await
                 }
                 None => {
-                    error!("Woker<{}>: Unexpected close of checks channel", self.id);
+                    debug!(
+                        "Woker<{}:{}>: Finished processing checks",
+                        self.runner_id, self.id
+                    );
                     break;
                 }
             }
